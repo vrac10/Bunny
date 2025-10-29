@@ -4,21 +4,30 @@ import torch
 from torch.utils.data import Sampler
 from torch import nn
 from transformers import Trainer
-from transformers.trainer import is_sagemaker_mp_enabled, get_parameter_names, has_length, ALL_LAYERNORM_LAYERS, logger
+try:
+    from transformers.trainer import is_sagemaker_mp_enabled, get_parameter_names, has_length, ALL_LAYERNORM_LAYERS, logger
+except ImportError:
+    # For newer transformers versions where ALL_LAYERNORM_LAYERS was removed
+    from transformers.trainer import is_sagemaker_mp_enabled, get_parameter_names, has_length, logger
+    ALL_LAYERNORM_LAYERS = [nn.LayerNorm]
 
 from typing import List, Optional
 
 
 def maybe_zero_3(param, ignore_status=False, name=None):
-    from deepspeed import zero
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-    if hasattr(param, "ds_id"):
-        if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
-            if not ignore_status:
-                print(name, 'no ignore status')
-        with zero.GatheredParameters([param]):
-            param = param.data.detach().cpu().clone()
-    else:
+    try:
+        from deepspeed import zero
+        from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+        if hasattr(param, "ds_id"):
+            if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
+                if not ignore_status:
+                    print(name, 'no ignore status')
+            with zero.GatheredParameters([param]):
+                param = param.data.detach().cpu().clone()
+        else:
+            param = param.detach().cpu().clone()
+    except ImportError:
+        # DeepSpeed not available, return param directly
         param = param.detach().cpu().clone()
     return param
 
@@ -129,12 +138,16 @@ class LengthGroupedSampler(Sampler):
 
 class BunnyTrainer(Trainer):
 
-    def _get_train_sampler(self) -> Optional[torch.utils.data.Sampler]:
-        if self.train_dataset is None or not has_length(self.train_dataset):
+    def _get_train_sampler(self, train_dataset=None) -> Optional[torch.utils.data.Sampler]:
+        # Support both old and new transformers API
+        if train_dataset is None:
+            train_dataset = self.train_dataset
+
+        if train_dataset is None or not has_length(train_dataset):
             return None
 
         if self.args.group_by_modality_length:
-            lengths = self.train_dataset.modality_lengths
+            lengths = train_dataset.modality_lengths
             return LengthGroupedSampler(
                 self.args.train_batch_size,
                 world_size=self.args.world_size * self.args.gradient_accumulation_steps,
@@ -142,7 +155,12 @@ class BunnyTrainer(Trainer):
                 group_by_modality=True,
             )
         else:
-            return super()._get_train_sampler()
+            # Try calling parent with dataset parameter for newer versions
+            try:
+                return super()._get_train_sampler(train_dataset)
+            except TypeError:
+                # Fall back to old API without parameter
+                return super()._get_train_sampler()
 
     def create_optimizer(self):
         """

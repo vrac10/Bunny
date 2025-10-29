@@ -12,7 +12,7 @@ from bunny.model import *
 
 def load_pretrained_model(model_path, model_base, model_name, model_type, load_8bit=False, load_4bit=False,
                           device_map="auto", device="cuda", **kwargs):
-    if model_type not in {'phi-1.5', 'phi-2', 'phi-3', 'stablelm-2', 'qwen1.5-1.8b', 'minicpm', 'llama3-8b'}:
+    if model_type not in {'phi-1.5', 'phi-2', 'phi-3', 'stablelm-2', 'qwen1.5-1.8b', 'minicpm', 'llama3-8b', 'llama3_1b'}:
         raise ValueError(f"Unknown Model Type {model_type}")
 
     kwargs = {"device_map": device_map, **kwargs}
@@ -67,6 +67,11 @@ def load_pretrained_model(model_path, model_base, model_name, model_type, load_8
             model = BunnyLlamaForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True,
                                                           config=lora_cfg_pretrained,
                                                           **kwargs)
+        elif model_type == 'llama3_1b':
+            tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=True)
+            model = BunnyLlama3_1bForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True,
+                                                              config=lora_cfg_pretrained,
+                                                              **kwargs)
 
         token_num, tokem_dim = model.lm_head.out_features, model.lm_head.in_features
         if model.lm_head.weight.shape[0] != token_num:
@@ -132,6 +137,10 @@ def load_pretrained_model(model_path, model_base, model_name, model_type, load_8
             tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=True)
             model = BunnyLlamaForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=cfg_pretrained,
                                                           **kwargs)
+        elif model_type == 'llama3_1b':
+            tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=True)
+            model = BunnyLlama3_1bForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=cfg_pretrained,
+                                                              **kwargs)
 
         mm_projector_weights = torch.load(os.path.join(model_path, 'mm_projector.bin'), map_location='cpu')
         mm_projector_weights = {k: v.to(torch.float16) for k, v in mm_projector_weights.items()}
@@ -155,8 +164,18 @@ def load_pretrained_model(model_path, model_base, model_name, model_type, load_8
         elif model_type == 'llama3-8b':
             tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
             model = BunnyLlamaForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
+        elif model_type == 'llama3_1b':
+            tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
+            model = BunnyLlama3_1bForCausalLM.from_pretrained(model_path, low_cpu_mem_usage=True, **kwargs)
 
     model.resize_token_embeddings(len(tokenizer))
+
+    # Ensure all embeddings are in the correct dtype after resizing
+    model.model.embed_tokens.weight.data = model.model.embed_tokens.weight.data.to(torch.float16)
+    model.lm_head.weight.data = model.lm_head.weight.data.to(torch.float16)
+
+    # Set model to eval mode
+    model.eval()
 
     vision_tower = model.get_vision_tower()
     if not vision_tower.is_loaded:
@@ -187,7 +206,12 @@ def load_pretrained_model(model_path, model_base, model_name, model_type, load_8
     else:
         context_len = 2048
 
-    if model_type == 'llama3-8b':
+    # Initialize generation_config if it doesn't exist
+    if model.generation_config is None:
+        from transformers import GenerationConfig
+        model.generation_config = GenerationConfig.from_model_config(model.config)
+
+    if model_type in ['llama3-8b', 'llama3_1b']:
         tokenizer.eos_token_id = 128001
         model.generation_config.pad_token_id = tokenizer.eos_token_id
 
